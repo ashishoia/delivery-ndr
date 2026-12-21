@@ -56,6 +56,8 @@ def understand(t):
             (1, r"tomorrow|\bkal\b|कल|நாளை"),
             (0, r"today|\baaj\b.*(deliver|bhej)|आज|இன்று")] if has(p, t)), None)
     if day is not None: return {"action": "reattempt", "day_offset": day, "slot": slot_in(t)}
+    if has(r"\bad+res+|\bpata\b.*(galat|badal|change)|naya pata|पता(?!\s*नहीं)|முகவரி", t):
+        return {"action": "ask_address"}
     return {"action": "redirect"}
 
 def is_yes(t): return has(r"^\W*(yes|ok|okay|correct|haan|ha\b|sahi|हाँ|हां|ஆம்|சரி)", t)
@@ -97,6 +99,11 @@ def opening(lang, ndr):
 LANG_ASK = "Which language shall we continue in: English, Hinglish, हिंदी (Hindi) or தமிழ் (Tamil)?"
 CHOICE = {"english": "en", "hinglish": "hinglish", "hindi": "hi", "हिंदी": "hi", "tamil": "ta", "தமிழ்": "ta"}
 
+ASK_ADDR = {"en": "Sure. Send the new address in one message: house number and street, a landmark, and the 6-digit pincode.",
+ "hinglish": "Theek hai. Naya address ek message mein bhejein: ghar number, gali, landmark aur 6 digit pincode.",
+ "hi": "ठीक है। नया पता एक संदेश में भेजें: मकान नंबर, गली, लैंडमार्क और 6 अंकों का पिनकोड।",
+ "ta": "சரி. புதிய முகவரியை ஒரே செய்தியில் அனுப்புங்கள்: வீட்டு எண், தெரு, அடையாளம், 6 இலக்க பின்கோடு."}
+
 def step(c, text):
     """c: conversation dict. Returns (reply, action_to_write_or_None)."""
     if c.get("closed"): return None, None
@@ -116,6 +123,7 @@ def step(c, text):
     if a == "close_politely":
         c["closed"] = True; return L[4], None
     if a == "no_promise": return L[5], None
+    if a == "ask_address": c.pop("pending", None); return ASK_ADDR[c["lang"]], None
     if a == "redirect" and "day" in c and slot_in(text):  # slot sent after the day
         u, a = {"action": "reattempt", "day_offset": c["day"], "slot": slot_in(text)}, "reattempt"
     if a == "redirect": return L[6], None
