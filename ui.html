@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NDR rescue</title>
+<style>:root{color-scheme:light dark}body{font:15px system-ui,sans-serif;max-width:52rem;margin:auto;padding:1rem}
+button,input{font:inherit;padding:.5rem}#list button{display:block;width:100%;text-align:left}p{white-space:pre-wrap;border-left:3px solid #0a7d5a;padding-left:.6rem}</style>
+<h1 id="h">NDR desk</h1><div id="m"></div><select id="f"><option value="">All</option><option>open</option><option>needs_ops</option><option>takeover</option><option>rescued</option><option>rto</option><option>closed</option><option>opted_out</option></select>
+<div id="list"></div><div id="t"></div><form id="s"><input id="x" aria-label="Message" placeholder="Type a message"> <button>Send</button></form>
+<script>
+const $=id=>document.getElementById(id), cid=location.pathname.split('/chat/')[1];
+let sel=cid, token=cid?'':prompt('Admin token');
+const url=()=>cid?'/api/chat/'+cid:'/api/admin/'+sel;
+async function api(u,body){const r=await fetch(u,{method:body?'POST':'GET',headers:{'Content-Type':'application/json','X-Token':token},body:body&&JSON.stringify(body)});if(!r.ok)throw Error(r.status);return r.json()}
+function el(tag,text){const e=document.createElement(tag);e.textContent=text;return e}
+async function draw(){
+ if(!cid){const d=await api('/api/admin');$('m').textContent=Object.entries(d.metrics).map(([k,v])=>k.replace('_',' ')+': '+v).join(', ');
+  $('list').replaceChildren(...d.rows.filter(r=>!$('f').value||r.status==$('f').value).map(r=>{const b=el('button',r.awb+' | '+r.brand+' | '+r.status);b.onclick=()=>{sel=r.id;draw()};return b}))}
+ if(sel)$('t').replaceChildren(...(await api(url())).map(m=>el('p',m.text)))}
+if(cid){$('h').textContent='Delivery help';$('f').hidden=true}
+$('s').onsubmit=async e=>{e.preventDefault();if(!sel||!$('x').value)return;await api(url(),{text:$('x').value});$('x').value='';draw()};
+$('f').onchange=draw;draw();setInterval(draw,5000)
+</script>

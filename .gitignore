@@ -1,0 +1,6 @@
+ndr.db
+.env
+__pycache__/
+
+ndr_events.jsonl
+sample_conversations.jsonl

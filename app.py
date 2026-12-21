@@ -1,0 +1,160 @@
+import hashlib, hmac, json, os, sqlite3, statistics, threading, time, uuid
+from fastapi import FastAPI, HTTPException, Header
+from fastapi.responses import FileResponse
+import core, tms
+
+app, lock = FastAPI(), threading.RLock()  # run ONE worker: the lock is per process
+db = sqlite3.connect(os.getenv("DB", "ndr.db"), check_same_thread=False)
+db.executescript("""create table if not exists conv(id text primary key, state text);
+create table if not exists optout(phone text primary key);
+create table if not exists timeline(cid text, at real, event text);""")
+ADMIN, KEY = os.getenv("ADMIN_TOKEN"), os.getenv("TMS_API_KEY")
+REMIND = int(os.getenv("REMIND_SECONDS", "900"))
+KEYS = {}
+
+def h(s): return hashlib.sha256(s.encode()).hexdigest()
+def log(i, who, text):
+    if who == "customer" and core.understand(text)["action"] == "address_update": text = "[address shared]"
+    db.execute("insert into timeline values(?,?,?)", (i, time.time(), f"{who}: {core.mask(text)}"))
+def save(i, c): db.execute("replace into conv values(?,?)", (i, json.dumps(c))); db.commit()
+def load(i):
+    r = db.execute("select state from conv where id=?", (i,)).fetchone()
+    if not r: raise HTTPException(404)
+    return json.loads(r[0])
+def opted(c): return db.execute("select 1 from optout where phone=?", (c["phone"],)).fetchone()
+
+def open_conv(key, ndr):
+    i = uuid.uuid5(uuid.NAMESPACE_URL, h(key) + ndr["ndr_id"]).hex  # one per NDR
+    KEYS[i] = key
+    with lock:
+        phone = h(ndr["customer"]["phone"])
+        if opted({"phone": phone}): return None, []
+        l = "en"
+        text = core.opening(l, ndr) + " " + core.LANG_ASK
+        if not db.execute("select 1 from conv where id=?", (i,)).fetchone():
+            log(i, "agent", text)
+            save(i, {"lang": l, "phone": phone, "status": "open", "start": time.time(), "last": time.time(),
+                     "ndr": {**{k: ndr[k] for k in ("ndr_id", "awb", "brand")}, "city": ndr.get("address", {}).get("city", ""), "reason_code": ndr.get("reason_code"), "items": ndr.get("items", [])}})
+    return i, [{"text": text}]
+
+def receive(i, text):
+    with lock:
+        c = load(i); log(i, "customer", text); c["last"] = time.time()
+        u = core.understand(text); reply = action = None
+        if c["status"] != "takeover" or u["action"] == "opt_out":
+            reply, action = core.step(c, text)
+        if action:
+            a = action["action"]
+            if a == "opt_out": db.execute("insert or ignore into optout values(?)", (c["phone"],)); db.commit()
+            try: ok = tms.write(KEYS.get(i) or KEY, c["ndr"], action)
+            except RuntimeError: ok = False
+            if ok == "bad_pin":  # not served: reopen and ask again
+                c.update(closed=False, partial=action)
+                reply = core.ASK_PIN[c["lang"]]; log(i, "agent", reply); save(i, c)
+                return [{"text": reply}]
+            log(i, "system", f"write {a}: {'ok' if ok else 'FAILED'}")
+            c["status"] = {"opt_out": "opted_out", "rto": "rto"}.get(a, "rescued") if ok else "needs_ops"
+            c["end"] = time.time(); c["outcome"] = c["status"]
+            if not ok and a != "opt_out": reply = core.SAY[c["lang"]][4]
+        elif c.get("closed") and c["status"] == "open": c["status"] = "closed"
+        if reply: log(i, "agent", reply)
+        save(i, c)
+    return [{"text": reply}] if reply else []
+
+if os.getenv("EVAL_HOOKS") == "1":
+    @app.post("/api/eval/conversations")
+    def start(b: dict):
+        ndr = tms.find_ndr(b["tms_api_key"], b["awb"])
+        if not ndr: raise HTTPException(404, "No NDR for that AWB")
+        i, m = open_conv(b["tms_api_key"], ndr)
+        return {"conversation_id": i, "messages": m}
+
+    @app.post("/api/eval/conversations/{i}/messages")
+    def message(i: str, b: dict): return {"messages": receive(i, b["text"])}
+
+def thread(i):
+    return [{"at": a, "text": e} for a, e in db.execute("select at,event from timeline where cid=? order by at", (i,))]
+def admin(t):
+    if not ADMIN or not hmac.compare_digest((t or "").encode(), ADMIN.encode()): raise HTTPException(401)
+
+@app.get("/api/chat/{i}")
+def chat(i: str):
+    with lock: load(i); return [m for m in thread(i) if not m["text"].startswith("system")]
+@app.post("/api/chat/{i}")
+def chat_send(i: str, b: dict): return receive(i, str(b["text"])[:1000])
+
+@app.get("/api/chat/{i}/details")
+def details(i: str):
+    """Personal data is read live from the TMS and never stored or logged."""
+    with lock: c = load(i)
+    n, key = c["ndr"], KEYS.get(i) or KEY
+    out = {"Order": {"Brand": n["brand"], "Tracking no.": n["awb"], "Items": ", ".join(x["name"] for x in n.get("items", []))},
+           "Customer": {}, "Status": {"Chat": c["status"].replace("_", " ")}}
+    if not key: return out
+    try:
+        s = tms.request(key, "GET", f"/v1/shipments/{n['awb']}")
+        if s.is_success:
+            s = s.json(); a = s.get("address", {}); nxt = s.get("next_attempt") or {}
+            out["Order"]["Payment"] = f"{s.get('payment_mode')} ₹{s.get('cod_amount')}"
+            out["Customer"]["Address"] = ", ".join(str(a[k]) for k in ("line1", "city", "pincode") if a.get(k))
+            out["Status"]["Shipment"] = str(s.get("status", "")).replace("_", " ").title()
+            if nxt: out["Status"]["Next attempt"] = f"{nxt.get('date')} {nxt.get('slot')}"
+        r = tms.request(key, "GET", "/v1/ndr", params={"awb": n["awb"]})
+        if r.is_success:
+            for e in tms.rows(r.json())[:1]:
+                who = e.get("customer", {})
+                out["Customer"].update(Name=who.get("name"), Phone="••••••" + str(who.get("phone", ""))[-4:])
+    except RuntimeError: out["Status"]["Note"] = "Order system is busy. Try again shortly."
+    return out
+
+@app.get("/api/admin")
+def overview(x_token: str = Header(None)):
+    admin(x_token)
+    with lock:
+        rows = [{"id": i, **json.loads(s)} for i, s in db.execute("select * from conv")]
+    done = [r for r in rows if "end" in r]; saved = sum(r.get("outcome") == "rescued" for r in rows)
+    return {"metrics": {"contacted": len(rows), "resolved": len(done),
+                        "rescued_pct": round(100 * saved / len(rows), 1) if rows else 0,
+                        "median_minutes": round(statistics.median([(r["end"] - r["start"]) / 60 for r in done]), 1) if done else 0},
+            "rows": [{"id": r["id"], "awb": r["ndr"]["awb"], "brand": r["ndr"]["brand"], "status": r["status"]} for r in rows]}
+
+@app.get("/api/admin/{i}")
+def detail(i: str, x_token: str = Header(None)):
+    admin(x_token)
+    with lock: return thread(i)
+@app.post("/api/admin/{i}")
+def takeover(i: str, b: dict, x_token: str = Header(None)):
+    admin(x_token)
+    with lock:
+        c = load(i)
+        if opted(c): raise HTTPException(409, "Customer opted out")
+        c["status"] = "takeover"
+        if b.get("text"): log(i, "agent", b["text"])
+        save(i, c)
+
+def html(name): return FileResponse(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+@app.get("/")
+def desk(): return html("ui.html")
+@app.get("/chat/{i}")
+def chat_page(i: str): return html("chat.html")
+
+def remind():
+    with lock:
+        for i, s in db.execute("select * from conv").fetchall():
+            c = json.loads(s)
+            if c["status"] != "open" or opted(c) or time.time() - c["last"] < REMIND: continue
+            if c.get("reminded"): c["status"] = "needs_ops"
+            else: c["reminded"] = True; log(i, "agent", core.SAY[c["lang"]][0].format(brand=c["ndr"]["brand"]))
+            c["last"] = time.time(); save(i, c)
+
+def every(seconds, fn):
+    def run():
+        while True:
+            try: fn()
+            except Exception as e: print("job failed:", type(e).__name__)
+            time.sleep(seconds)
+    threading.Thread(target=run, daemon=True).start()
+
+every(30, remind)
+if os.getenv("POLL") == "1" and KEY:
+    every(300, lambda: [open_conv(KEY, n) for n in tms.feed(KEY)])
