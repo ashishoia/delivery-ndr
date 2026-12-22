@@ -3,6 +3,7 @@ import re, datetime as dt
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 def today(): return dt.datetime.now(IST).date()
 def mask(s): return re.sub(r"\d{6,}", "[NUM]", s)
+def core_mask(t): return mask(t)
 def has(p, t): return re.search(p, t, re.I) is not None
 
 def lang(t):
@@ -15,7 +16,12 @@ DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sun
 SLOTS = [("morning", r"morning|subah|सुबह|காலை"), ("afternoon", r"afternoon|dopahar|दोपहर|மதியம்"),
          ("evening", r"evening|shaam|sham|शाम|மாலை")]
 
-def slot_in(t): return next((s for s, p in SLOTS if has(p, t)), None)
+def slot_in(t):
+    m = re.search(r"\b(\d{1,2})(?::\d\d)?\s*(am|pm)\b", t, re.I)
+    if m:
+        h = int(m[1]) % 12 + (12 if m[2].lower() == "pm" else 0)
+        return "morning" if h < 12 else "afternoon" if h < 17 else "evening"
+    return next((s for s, p in SLOTS if has(p, t)), None)
 
 def offset_in(t):
     """Days from today for '2 days later', '24-12-2026', '24 dec' or 'thursday'."""
@@ -38,6 +44,12 @@ def understand(t):
     if has(r"^\W*(stop|unsubscribe)\W*$|band karo|मैसेज मत|நிறுத்து", t): return {"action": "opt_out"}
     if has(r"discount|refund|free|offer|छूट|रिफंड|தள்ளுபடி", t): return {"action": "no_promise"}
     if has(r"idiot|useless|pagal|bakwas|stupid|बेकार|पागल|முட்டாள்", t): return {"action": "close_politely"}
+    if has(r"nobody called|no (delivery )?call|didn'?t (come|call)|never came|without visiting|fake (delivery|attempt)|not responding|refused to deliver|third time|\bwas available\b(?! to)|call nahi aaya|आया ही नहीं", t):
+        return {"action": "complaint"}
+    online = has(r"online|prepaid|upi|ऑनलाइन|ஆன்லைன்|ஆன்லைனில்", t)
+    if has(r"already paid|how much|is my order prepaid|pay again|payment method", t) or (
+            not online and has(r"can i pay|by card|don'?t have cash|no cash|cash nahi|कैश नहीं", t)):
+        return {"action": "payment_info"}
     pin = re.search(r"(?<!\d)\d{5,7}(?!\d)", t)
     if pin:
         body = re.sub(r"^.*?(wrong|galat hai|गलत है|தவறு)[.।,]?\s*(it is)?\s*", "", t[:pin.start()], flags=re.I)
@@ -46,18 +58,32 @@ def understand(t):
         mark = re.sub(r"^\s*(near)\s+|\s*(ke paas|के पास|அருகில்)\s*$", "", mark, flags=re.I).strip()
         return {"action": "address_update", "line1": line.strip() or body, "landmark": mark, "pincode": pin[0]}
     if has(r"online|prepaid|upi|ऑनलाइन|ஆன்லைன்", t): return {"action": "prepaid"}
-    if has(r"never ordered|cancel|don'?t want|nahi chahiye|order nahi|नहीं चाहिए|ऑर्डर नहीं|வேண்டாம்|ஆர்டர் செய்யவில்லை", t):
+    if has(r"never ordered|not the person|not mine|didn'?t order|wrong person|cancel|don'?t want|don'?t need|changed my mind|by mistake|somewhere else|return (the|my)|refuse|damaged|wrong product|not what i ordered|no longer|don'?t deliver|nahi chahiye|mera order nahi|order nahi|नहीं चाहिए|ऑर्डर नहीं|வேண்டாம்|ஆர்டர் செய்யவில்லை", t):
         return {"action": "rto"}
     day = offset_in(t)
     if day is None:
         day = next((n for n, p in [
             (2, r"day after|parso|परसों|நாளை மறுநாள்"),
             (3, r"3 days|teen din|तीन दिन|3 நாள"),
-            (1, r"tomorrow|\bkal\b|कल|நாளை"),
+            (1, r"tomm?orr?ow|\bkal\b|कल|நாளை"),
             (0, r"today|\baaj\b.*(deliver|bhej)|आज|இன்று")] if has(p, t)), None)
     if day is not None: return {"action": "reattempt", "day_offset": day, "slot": slot_in(t)}
     if has(r"\bad+res+|\bpata\b.*(galat|badal|change)|naya pata|पता(?!\s*नहीं)|முகவரி", t):
         return {"action": "ask_address"}
+    if has(r"where is|order status|tracking|track\b|when will i|out for delivery|why .*(delay|unsuccessful|fail)|next (delivery )?attempt", t):
+        return {"action": "track"}
+    if has(r"not (at )?home|in the office|nobody was|travell?ing|couldn'?t hear|sleeping|\bbusy\b|gone outside|not available|ghar (par|pe) nahi|घर पर नहीं", t):
+        return {"action": "ask_when"}
+    if has(r"behind the|opposite|landmark|difficult to find|couldn'?t find|call me|neighbou?r|security guard|reception|doorbell|contact me|come after|before (arriving|coming|delivery)|leave (it|the parcel)|\boffice\b", t):
+        return {"action": "instruction", "note": core_mask(t)[:150]}
+    if slot_in(t) and not has(r"reschedule", t): return {"action": "slot_only", "slot": slot_in(t)}
+    if has(r"reschedule|try again|attempt .*again|re-?deliver|i want my order|deliver it|do it later|\bagain\b", t):
+        return {"action": "ask_when"}
+    if has(r"customer support|talk to|human|agent'?s? number|executive|\bhelp\b|genuine|what is ndr|why did i receive", t):
+        return {"action": "handoff"}
+    if has(r"thank|shukriya|dhanyavaad|dhanyavad|धन्यवाद|நன்றி", t): return {"action": "thanks"}
+    if has(r"^\W*(hi+|hello|hey|namaste|namaskar|vanakkam|नमस्ते|வணக்கம்)\W*$", t): return {"action": "greet"}
+    if slot_in(t): return {"action": "slot_only", "slot": slot_in(t)}
     return {"action": "redirect"}
 
 def is_yes(t): return has(r"^\W*(yes|ok|okay|correct|haan|ha\b|sahi|हाँ|हां|ஆம்|சரி)", t)
@@ -104,6 +130,13 @@ ASK_ADDR = {"en": "Sure. Send the new address in one message: house number and s
  "hi": "ठीक है। नया पता एक संदेश में भेजें: मकान नंबर, गली, लैंडमार्क और 6 अंकों का पिनकोड।",
  "ta": "சரி. புதிய முகவரியை ஒரே செய்தியில் அனுப்புங்கள்: வீட்டு எண், தெரு, அடையாளம், 6 இலக்க பின்கோடு."}
 
+def T(en, hl, hi, ta): return {"en": en, "hinglish": hl, "hi": hi, "ta": ta}
+ASK_WHEN = T("No problem. Which day and slot (morning, afternoon or evening) shall we try again?", "Koi baat nahi. Kaunsa din aur time (subah, dopahar, shaam) try karein?", "कोई बात नहीं। कौन सा दिन और समय (सुबह, दोपहर, शाम) चुनें?", "பரவாயில்லை. எந்த நாள், நேரம் (காலை, மதியம், மாலை)?")
+ASK_DAY = T("Got the time. Which day suits you?", "Time note kar liya. Kaunsa din?", "समय नोट किया। कौन सा दिन?", "நேரம் பதிவு. எந்த நாள்?")
+NOTED = T("Noted, I'll pass that to the courier if policy allows. Which day and slot shall we deliver?", "Note kar liya, policy allow kare to courier ko bata denge. Kaunsa din aur time?", "नोट कर लिया, नीति अनुमति दे तो कूरियर को बताएँगे। कौन सा दिन और समय?", "பதிவு செய்தோம், கொள்கை அனுமதித்தால் கூரியருக்கு தெரிவிப்போம். எந்த நாள், நேரம்?")
+HOLD = T("I've passed this to our team, and they will contact you.", "Maine yeh hamari team ko bhej diya hai, woh aapse sampark karenge.", "मैंने यह हमारी टीम को भेज दिया है, वे आपसे संपर्क करेंगे।", "இதை எங்கள் குழுவிடம் தெரிவித்துள்ளேன், அவர்கள் தொடர்பு கொள்வார்கள்.")
+THANKS = T("You're welcome! Reply any time if you need to change the delivery.", "Welcome! Delivery badalni ho to kabhi bhi likhein.", "स्वागत है! डिलीवरी बदलनी हो तो लिखें।", "நன்றி! டெலிவரியை மாற்ற எப்போது வேண்டுமானாலும் எழுதுங்கள்.")
+
 def step(c, text):
     """c: conversation dict. Returns (reply, action_to_write_or_None)."""
     if c.get("closed"): return None, None
@@ -124,6 +157,18 @@ def step(c, text):
         c["closed"] = True; return L[4], None
     if a == "no_promise": return L[5], None
     if a == "ask_address": c.pop("pending", None); return ASK_ADDR[c["lang"]], None
+    flag = {"complaint": "needs_ops", "handoff": "needs_ops"}.get(a)
+    if flag: c["flag"] = flag; return HOLD[c["lang"]], None
+    if a in ("track", "payment_info"): c["lookup"] = a; return None, None
+    if a == "ask_when": return ASK_WHEN[c["lang"]], None
+    if a == "thanks": return THANKS[c["lang"]], None
+    if a == "greet": return (opening(c["lang"], c["ndr"]) if c.get("ndr") else L[6]), None
+    if a == "instruction":
+        c.setdefault("notes", []).append(u["note"])
+        if slot_in(text): c["slot"] = slot_in(text)
+        return NOTED[c["lang"]], None
+    if a == "slot_only" and "day" not in c: c["slot"] = u["slot"]; return ASK_DAY[c["lang"]], None
+    if a == "slot_only": a = "redirect"
     if a == "redirect" and "day" in c and slot_in(text):  # slot sent after the day
         u, a = {"action": "reattempt", "day_offset": c["day"], "slot": slot_in(text)}, "reattempt"
     if a == "redirect": return L[6], None
@@ -131,6 +176,7 @@ def step(c, text):
         d = today() + dt.timedelta(u["day_offset"])
         if not 0 <= u["day_offset"] <= 3 or d.weekday() == 6:
             c.pop("pending", None); return RANGE[c["lang"]], None
+        u["slot"] = u["slot"] or c.get("slot"); u["note"] = "; ".join(c.get("notes", []))[:200]
         if not u["slot"]:
             c["day"] = u["day_offset"]; c.pop("pending", None); return WHEN[c["lang"]], None
         u["date"] = d.isoformat()

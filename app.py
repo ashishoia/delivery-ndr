@@ -37,12 +37,33 @@ def open_conv(key, ndr):
                      "ndr": {**{k: ndr[k] for k in ("ndr_id", "awb", "brand")}, "city": ndr.get("address", {}).get("city", ""), "reason_code": ndr.get("reason_code"), "items": ndr.get("items", [])}})
     return i, [{"text": text}]
 
+LABELS = {"en": ("Status", "Next attempt", "No attempt is scheduled yet. Send a day and slot.", "Order", "Reply ONLINE and we'll send a payment link."),
+          "hinglish": ("Status", "Agla attempt", "Abhi koi attempt schedule nahi hai. Din aur time bhejein.", "Order", "ONLINE likhein, hum payment link bhejenge."),
+          "hi": ("स्थिति", "अगला प्रयास", "अभी कोई प्रयास तय नहीं है। दिन और समय भेजें।", "ऑर्डर", "ONLINE लिखें, हम पेमेंट लिंक भेजेंगे।"),
+          "ta": ("நிலை", "அடுத்த முயற்சி", "இன்னும் முயற்சி திட்டமிடப்படவில்லை. நாள், நேரம் அனுப்புங்கள்.", "ஆர்டர்", "ONLINE என அனுப்புங்கள், பணம் செலுத்தும் இணைப்பு அனுப்புவோம்.")}
+
+def lookup_reply(kind, c, key):
+    L = LABELS[c["lang"]]; fallback = core.HOLD[c["lang"]]
+    try:
+        s = tms.request(key, "GET", f"/v1/shipments/{c['ndr']['awb']}") if key else None
+        if not s or not s.is_success: return fallback
+        s = s.json()
+    except RuntimeError: return fallback
+    if kind == "payment_info":
+        return f"{L[3]}: {s.get('payment_mode')} ₹{s.get('cod_amount')}. " + (L[4] if s.get("payment_mode") == "COD" else "")
+    n = s.get("next_attempt")
+    return f"{L[0]}: {str(s.get('status', '')).replace('_', ' ').title()}. " + (f"{L[1]}: {n['date']} {n['slot']}." if n else L[2])
+
 def receive(i, text):
     with lock:
         c = load(i); log(i, "customer", text); c["last"] = time.time()
         u = core.understand(text); reply = action = None
         if c["status"] != "takeover" or u["action"] == "opt_out":
             reply, action = core.step(c, text)
+        look = c.pop("lookup", None)
+        if look:
+            reply = lookup_reply(look, c, KEYS.get(i) or KEY)
+        if c.pop("flag", None): c["status"] = "needs_ops"; log(i, "system", "flagged for the desk")
         if action:
             a = action["action"]
             if a == "opt_out": db.execute("insert or ignore into optout values(?)", (c["phone"],)); db.commit()

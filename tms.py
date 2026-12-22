@@ -26,7 +26,7 @@ def write(key, ndr, u):
         r = request(key, "GET", PATHS["pincode"].format(pin=u["pincode"]))
         if r.status_code != 200 or r.json().get("serviceable") is False: return "bad_pin"
         body = {"line1": u["line1"], "landmark": u["landmark"], "city": ndr.get("city", ""), "pincode": u["pincode"]}
-    elif a == "reattempt": body = {"date": u["date"], "slot": u["slot"], "note": "confirmed on chat"}
+    elif a == "reattempt": body = {"date": u["date"], "slot": u["slot"], "note": u.get("note") or "confirmed on chat"}
     elif a == "prepaid": body = {"mode": "prepaid"}
     elif a == "rto": body = {"reason": "customer cancelled on chat"}
     else: body = {}
