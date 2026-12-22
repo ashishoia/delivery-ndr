@@ -1,6 +1,6 @@
-import hashlib, hmac, json, os, sqlite3, statistics, threading, time, uuid
+import hashlib, hmac, json, os, random, sqlite3, statistics, threading, time, uuid
 from fastapi import FastAPI, HTTPException, Header
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 import core, tms
 
 app, lock = FastAPI(), threading.RLock()  # run ONE worker: the lock is per process
@@ -71,6 +71,21 @@ if os.getenv("EVAL_HOOKS") == "1":
 
     @app.post("/api/eval/conversations/{i}/messages")
     def message(i: str, b: dict): return {"messages": receive(i, b["text"])}
+
+if os.getenv("DEMO") == "1":  # public test link: sandbox data only
+    LAST = [0.0]
+    @app.get("/demo")
+    def demo():
+        if time.time() - LAST[0] < 5: raise HTTPException(429, "Please wait a few seconds and retry")
+        LAST[0] = time.time()
+        try:
+            key = tms.httpx.post(tms.BASE + "/v1/sandbox/tenants", json={"name": "web-demo"}, timeout=30).json()["api_key"]
+            r = tms.request(key, "GET", "/v1/ndr", params={"status": "open", "per_page": 50}); r.raise_for_status()
+            for ndr in random.sample(tms.rows(r.json()), 5):
+                i, _ = open_conv(key, ndr)
+                if i: return RedirectResponse(f"/chat/{i}", status_code=303)  # None means opted out
+        except Exception as e: print("demo failed:", type(e).__name__)
+        raise HTTPException(503, "Sandbox unavailable, please retry")
 
 def thread(i):
     return [{"at": a, "text": e} for a, e in db.execute("select at,event from timeline where cid=? order by at", (i,))]
