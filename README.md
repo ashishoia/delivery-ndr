@@ -1,5 +1,5 @@
 # NDR rescue
-Run: `pip install -r requirements.txt`, then `EVAL_HOOKS=1 ADMIN_TOKEN=customer32 uvicorn app:app`.
+Run: `pip install -r requirements.txt`, then `EVAL_HOOKS=1 ADMIN_TOKEN=<long-secret> uvicorn app:app`.
 Console at `/`, customer chat at `/chat/<conversation id>`. Tests: `python test_app.py`.
 Env: TMS_API_KEY, POLL=1 (contacts every NDR in the feed), REMIND_SECONDS, DB (put on a persistent disk).
 Limits: one worker; TMS paths in tms.py are unverified; no brand config; chat links are not authenticated beyond the random-looking id.
