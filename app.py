@@ -10,9 +10,16 @@ create table if not exists optout(phone text primary key);
 create table if not exists timeline(cid text, at real, event text);""")
 ADMIN, KEY = os.getenv("ADMIN_TOKEN"), os.getenv("TMS_API_KEY")
 REMIND = int(os.getenv("REMIND_SECONDS", "900"))
-KEYS = {}
+KEYS = {}  # keys supplied by the test hooks; memory only, never written to the database
+def key_for(i, c):
+    """A conversation opened with its own key may use only that key. After a restart it fails closed
+    (flagged for the desk) rather than writing into a different tenant with the default key."""
+    return KEYS.get(i) if c.get("own_key") else KEY
 
-def h(s): return hashlib.sha256(s.encode()).hexdigest()
+PEPPER = os.getenv("PHONE_PEPPER", "")
+if not PEPPER: print("WARNING: PHONE_PEPPER is not set, so phone hashes can be guessed. Set it in production.")
+def h(s): return hmac.new(PEPPER.encode() or b"dev-only", s.encode(), hashlib.sha256).hexdigest()
+if os.getenv("WEB_CONCURRENCY", "1") != "1": print("WARNING: run ONE worker; locks, keys and reminders live inside one process")
 def log(i, who, text):
     if who == "customer" and core.understand(text)["action"] == "address_update": text = "[address shared]"
     db.execute("insert into timeline values(?,?,?)", (i, time.time(), f"{who}: {core.mask(text)}"))
@@ -23,19 +30,21 @@ def load(i):
     return json.loads(r[0])
 def opted(c): return db.execute("select 1 from optout where phone=?", (c["phone"],)).fetchone()
 
-def open_conv(key, ndr):
+def open_conv(key, ndr, own=False):
     i = uuid.uuid5(uuid.NAMESPACE_URL, h(key) + ndr["ndr_id"]).hex  # one per NDR
-    KEYS[i] = key
+    if own: KEYS[i] = key
     with lock:
         phone = h(ndr["customer"]["phone"])
         if opted({"phone": phone}): return None, []
         l = "en"
         text = core.opening(l, ndr) + " " + core.LANG_ASK
-        if not db.execute("select 1 from conv where id=?", (i,)).fetchone():
+        row = db.execute("select state from conv where id=?", (i,)).fetchone()
+        fresh = not row or not json.loads(row[0]).get("talked")  # a repeated start gets the same reply until the customer answers
+        if not row:
             log(i, "agent", text)
-            save(i, {"lang": l, "phone": phone, "status": "open", "start": time.time(), "last": time.time(),
+            save(i, {"lang": l, "own_key": own, "phone": phone, "status": "open", "start": time.time(), "last": time.time(),
                      "ndr": {**{k: ndr[k] for k in ("ndr_id", "awb", "brand")}, "city": ndr.get("address", {}).get("city", ""), "reason_code": ndr.get("reason_code"), "items": ndr.get("items", [])}})
-    return i, [{"text": text}]
+    return i, ([{"text": text}] if fresh else [])
 
 LABELS = {"en": ("Status", "Next attempt", "No attempt is scheduled yet. Send a day and slot.", "Order", "Reply ONLINE and we'll send a payment link."),
           "hinglish": ("Status", "Agla attempt", "Abhi koi attempt schedule nahi hai. Din aur time bhejein.", "Order", "ONLINE likhein, hum payment link bhejenge."),
@@ -56,18 +65,18 @@ def lookup_reply(kind, c, key):
 
 def receive(i, text):
     with lock:
-        c = load(i); log(i, "customer", text); c["last"] = time.time()
+        c = load(i); log(i, "customer", text); c["last"] = time.time(); c["talked"] = True
         u = core.understand(text); reply = action = None
         if c["status"] != "takeover" or u["action"] == "opt_out":
             reply, action = core.step(c, text)
         look = c.pop("lookup", None)
         if look:
-            reply = lookup_reply(look, c, KEYS.get(i) or KEY)
+            reply = lookup_reply(look, c, key_for(i, c))
         if c.pop("flag", None): c["status"] = "needs_ops"; log(i, "system", "flagged for the desk")
         if action:
             a = action["action"]
             if a == "opt_out": db.execute("insert or ignore into optout values(?)", (c["phone"],)); db.commit()
-            try: ok = tms.write(KEYS.get(i) or KEY, c["ndr"], action)
+            try: ok = tms.write(key_for(i, c), c["ndr"], action) if key_for(i, c) else False
             except RuntimeError: ok = False
             if ok == "bad_pin":  # not served: reopen and ask again
                 c.update(closed=False, partial=action)
@@ -87,7 +96,7 @@ if os.getenv("EVAL_HOOKS") == "1":
     def start(b: dict):
         ndr = tms.find_ndr(b["tms_api_key"], b["awb"])
         if not ndr: raise HTTPException(404, "No NDR for that AWB")
-        i, m = open_conv(b["tms_api_key"], ndr)
+        i, m = open_conv(b["tms_api_key"], ndr, own=True)
         return {"conversation_id": i, "messages": m}
 
     @app.post("/api/eval/conversations/{i}/messages")
@@ -103,7 +112,7 @@ if os.getenv("DEMO") == "1":  # public test link: sandbox data only
             key = tms.httpx.post(tms.BASE + "/v1/sandbox/tenants", json={"name": "web-demo"}, timeout=30).json()["api_key"]
             r = tms.request(key, "GET", "/v1/ndr", params={"status": "open", "per_page": 50}); r.raise_for_status()
             for ndr in random.sample(tms.rows(r.json()), 5):
-                i, _ = open_conv(key, ndr)
+                i, _ = open_conv(key, ndr, own=True)
                 if i: return RedirectResponse(f"/chat/{i}", status_code=303)  # None means opted out
         except Exception as e: print("demo failed:", type(e).__name__)
         raise HTTPException(503, "Sandbox unavailable, please retry")
@@ -123,7 +132,7 @@ def chat_send(i: str, b: dict): return receive(i, str(b["text"])[:1000])
 def details(i: str):
     """Personal data is read live from the TMS and never stored or logged."""
     with lock: c = load(i)
-    n, key = c["ndr"], KEYS.get(i) or KEY
+    n, key = c["ndr"], key_for(i, c)
     out = {"Order": {"Brand": n["brand"], "Tracking no.": n["awb"], "Items": ", ".join(x["name"] for x in n.get("items", []))},
            "Customer": {}, "Status": {"Chat": c["status"].replace("_", " ")}}
     if not key: return out
@@ -148,10 +157,13 @@ def overview(x_token: str = Header(None)):
     admin(x_token)
     with lock:
         rows = [{"id": i, **json.loads(s)} for i, s in db.execute("select * from conv")]
-    done = [r for r in rows if "end" in r]; saved = sum(r.get("outcome") == "rescued" for r in rows)
-    return {"metrics": {"contacted": len(rows), "resolved": len(done),
-                        "rescued_pct": round(100 * saved / len(rows), 1) if rows else 0,
-                        "median_minutes": round(statistics.median([(r["end"] - r["start"]) / 60 for r in done]), 1) if done else 0},
+    n = lambda o: sum(r.get("outcome") == o for r in rows)
+    final = [r for r in rows if r.get("outcome") in ("rescued", "rto")]  # a decision about the parcel was made
+    return {"metrics": {"contacted": len(rows), "rescued": n("rescued"), "rescued_pct": round(100 * n("rescued") / len(rows), 1) if rows else 0,
+                        "returned_rto": n("rto"), "opted_out": n("opted_out"), "write_failed": n("needs_ops"),
+                        "needs_desk": sum(r["status"] == "needs_ops" and "outcome" not in r for r in rows),
+                        "in_progress": sum(r["status"] in ("open", "takeover") and "outcome" not in r for r in rows),
+                        "median_minutes_to_resolve": round(statistics.median([(r["end"] - r["start"]) / 60 for r in final]), 1) if final else 0},
             "rows": [{"id": r["id"], "awb": r["ndr"]["awb"], "brand": r["ndr"]["brand"], "status": r["status"]} for r in rows]}
 
 @app.get("/api/admin/{i}")
